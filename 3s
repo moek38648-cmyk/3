@@ -1,0 +1,162 @@
+import requests
+import re
+import urllib3
+import time
+import threading
+import logging
+import random
+from datetime import datetime
+from urllib.parse import urlparse, parse_qs, urljoin
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# ===============================
+# DATE RANGE CONFIG (မိမိပြင်မည်)
+# ===============================
+START_DATE = "2026-04-27"   # စတင်မည့်ရက် (YYYY-MM-DD)
+END_DATE   = "2026-04-28"   # ပြီးဆုံးမည့်ရက်
+
+def is_within_allowed_dates():
+    """ယနေ့ရက်သည် START_DATE နှင့် END_DATE အတွင်းတွင်ရှိမရှိ စစ်ဆေးသည်"""
+    today = datetime.now().date()
+    start = datetime.strptime(START_DATE, "%Y-%m-%d").date()
+    end = datetime.strptime(END_DATE, "%Y-%m-%d").date()
+    return start <= today <= end
+
+# ===============================
+# CONFIG (3 sec dead detection)
+# ===============================
+PING_THREADS = 3
+MIN_INTERVAL = 0.2
+MAX_INTERVAL = 0.5
+DEAD_SECONDS = 3
+CHECK_INTERVAL = 0.5
+DEBUG = False
+
+# ===============================
+# COLOR SYSTEM
+# ===============================
+RED = "\033[91m"
+GREEN = "\033[92m"
+CYAN = "\033[96m"
+YELLOW = "\033[93m"
+MAGENTA = "\033[95m"
+RESET = "\033[0m"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", datefmt="%H:%M:%S")
+stop_event = threading.Event()
+
+def quick_internet_check():
+    try:
+        r = requests.get("http://www.google.com", timeout=1.5)
+        return r.status_code == 200
+    except:
+        return False
+
+def banner():
+    print(f"""{MAGENTA}
+╔══════════════════════════════════════════════╗
+║     Ruijie Termux - Scheduled Edition       ║
+║     Valid: {START_DATE}  →  {END_DATE}      ║
+╚══════════════════════════════════════════════╝
+{RESET}""")
+
+def fast_ping(auth_link, sid):
+    session = requests.Session()
+    consecutive_failures = 0
+    while not stop_event.is_set():
+        try:
+            session.get(auth_link, timeout=2)
+            consecutive_failures = 0
+        except:
+            consecutive_failures += 1
+            time.sleep(min(1, consecutive_failures * 0.5))
+            continue
+        time.sleep(random.uniform(MIN_INTERVAL, MAX_INTERVAL))
+
+def start_process():
+    banner()
+    
+    # Date range check
+    if not is_within_allowed_dates():
+        print(f"{RED}[!] Today is NOT within allowed date range.{RESET}")
+        print(f"{YELLOW}Allowed from {START_DATE} to {END_DATE}. Exiting...{RESET}")
+        return
+    
+    logging.info(f"{CYAN}Date OK. Starting Termux Engine (3s dead detection)...{RESET}")
+
+    while not stop_event.is_set():
+        session = requests.Session()
+        test_url = "http://connectivitycheck.gstatic.com/generate_204"
+
+        try:
+            r = requests.get(test_url, allow_redirects=True, timeout=3)
+
+            if r.url == test_url and quick_internet_check():
+                print(f"{YELLOW}[•]{RESET} Internet Active - Monitoring...     ", end="\r")
+                time.sleep(3)
+                continue
+
+            portal_url = r.url
+            parsed_portal = urlparse(portal_url)
+            portal_host = f"{parsed_portal.scheme}://{parsed_portal.netloc}"
+
+            print(f"\n{CYAN}[*] Captive Portal Detected{RESET}")
+
+            # Extract SID
+            r1 = session.get(portal_url, verify=False, timeout=10)
+            path_match = re.search(r"location\.href\s*=\s*['\"]([^'\"]+)['\"]", r1.text)
+            next_url = urljoin(portal_url, path_match.group(1)) if path_match else portal_url
+            r2 = session.get(next_url, verify=False, timeout=10)
+
+            sid = parse_qs(urlparse(r2.url).query).get('sessionId', [None])[0]
+            if not sid:
+                sid_match = re.search(r'sessionId=([a-zA-Z0-9]+)', r2.text)
+                sid = sid_match.group(1) if sid_match else None
+
+            if not sid:
+                logging.warning(f"{RED}Session ID Not Found{RESET}")
+                time.sleep(3)
+                continue
+
+            print(f"{GREEN}[✓]{RESET} Session ID: {sid}")
+
+            # Build Auth Link
+            params = parse_qs(parsed_portal.query)
+            gw_addr = params.get('gw_address', ['192.168.60.1'])[0]
+            gw_port = params.get('gw_port', ['2060'])[0]
+
+            auth_link = f"http://{gw_addr}:{gw_port}/wifidog/auth?token={sid}&phonenumber=12345"
+
+            print(f"{MAGENTA}[*] Launching {PING_THREADS} threads (3s dead timeout)...{RESET}")
+
+            threads = []
+            for _ in range(PING_THREADS):
+                t = threading.Thread(target=fast_ping, args=(auth_link, sid), daemon=True)
+                t.start()
+                threads.append(t)
+
+            dead_seconds = 0.0
+            while not stop_event.is_set():
+                if quick_internet_check():
+                    dead_seconds = 0.0
+                    print(f"{GREEN}[✓] Connected{RESET}        ", end="\r")
+                else:
+                    dead_seconds += CHECK_INTERVAL
+                    print(f"{YELLOW}[~] No internet ({dead_seconds:.1f}s / {DEAD_SECONDS}s){RESET}", end="\r")
+                    if dead_seconds >= DEAD_SECONDS:
+                        print(f"\n{RED}[!] Dead for {DEAD_SECONDS}s, re-authenticating...{RESET}")
+                        break
+                time.sleep(CHECK_INTERVAL)
+
+        except Exception as e:
+            if DEBUG:
+                logging.error(f"{RED}Error: {e}{RESET}")
+            time.sleep(2)
+
+if __name__ == "__main__":
+    try:
+        start_process()
+    except KeyboardInterrupt:
+        stop_event.set()
+        print(f"\n{RED}Scheduled Engine Stopped.{RESET}")
